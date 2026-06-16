@@ -25,6 +25,8 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 import threading
 import shutil
 import json
+import queue
+import time
 
 # ============================================================
 # 颜色主题
@@ -313,6 +315,8 @@ class WeChatExporterGUI:
         self.contacts = []
         self.export_path = os.path.expanduser("~/Desktop/微信导出")
         self.is_exporting = False
+        self._load_queue = queue.Queue()
+        self._export_queue = queue.Queue()
 
         self._build_ui()
         self._center_window()
@@ -384,6 +388,9 @@ class WeChatExporterGUI:
         tk.Button(btn_row, text="取消全选", font=("PingFang SC", 9), relief=tk.FLAT, bg="#f5f5f5",
                   fg=COLORS["text_secondary"], cursor="hand2",
                   command=lambda: self.group_listbox.selection_clear(0, tk.END)).pack(side=tk.LEFT, padx=(4, 0))
+        tk.Button(btn_row, text="重新加载列表", font=("PingFang SC", 9), relief=tk.FLAT, bg="#e8f5e9",
+                  fg=COLORS["primary"], cursor="hand2",
+                  command=self._load_data).pack(side=tk.RIGHT)
 
         list_frame = tk.Frame(group_frame, bg=COLORS["card_bg"])
         list_frame.pack(fill=tk.BOTH, expand=True)
@@ -640,21 +647,46 @@ class WeChatExporterGUI:
             self._show_error("未找到 wechat-insight", "请确保 wechat-insight 文件夹在 ~/Desktop/ 下")
             return
 
+        self.group_listbox.delete(0, tk.END)
+        self.contact_listbox.delete(0, tk.END)
+        self.group_listbox.insert(tk.END, "正在加载群聊...")
+        self.contact_listbox.insert(tk.END, "正在加载联系人...")
+        self.group_count.config(text="加载中...")
+        self.contact_count.config(text="加载中...")
+        self.status_label.config(text="正在加载群聊和联系人列表...")
+
         def load():
-            self.root.after(0, lambda: self.status_label.config(text="正在加载群聊和联系人列表..."))
-            self.root.after(0, lambda: self.group_count.config(text="加载中..."))
-            self.root.after(0, lambda: self.contact_count.config(text="加载中..."))
-
-            success, stdout, stderr = self.backend.run_command(["list"], timeout=120)
-
-            if success:
-                groups, contacts = self._parse_list_output(stdout)
-                self.root.after(0, lambda: self._update_lists(groups, contacts))
-            else:
-                error_detail = stderr or stdout or "未知错误"
-                self.root.after(0, lambda: self._show_load_error(error_detail))
+            start = time.time()
+            try:
+                success, stdout, stderr = self.backend.run_command(["list"], timeout=120)
+                elapsed = time.time() - start
+                if success:
+                    groups, contacts = self._parse_list_output(stdout)
+                    self._load_queue.put(("success", groups, contacts, elapsed, stdout))
+                else:
+                    error_detail = stderr or stdout or "未知错误"
+                    self._load_queue.put(("error", error_detail, elapsed))
+            except Exception as e:
+                elapsed = time.time() - start
+                self._load_queue.put(("error", f"{type(e).__name__}: {e}", elapsed))
 
         threading.Thread(target=load, daemon=True).start()
+        self.root.after(100, self._poll_load_queue)
+
+    def _poll_load_queue(self):
+        """在 Tk 主线程处理后台加载结果。"""
+        try:
+            result = self._load_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_load_queue)
+            return
+
+        if result[0] == "success":
+            _, groups, contacts, elapsed, stdout = result
+            self._update_lists(groups, contacts, elapsed, stdout)
+        else:
+            _, error_detail, elapsed = result
+            self._show_load_error(f"{error_detail}\n\n加载耗时: {elapsed:.1f} 秒")
 
     def _show_load_error(self, error_msg):
         """显示加载错误"""
@@ -755,11 +787,13 @@ class WeChatExporterGUI:
 
         return groups, contacts
 
-    def _update_lists(self, groups, contacts):
+    def _update_lists(self, groups, contacts, elapsed=None, raw_output=None):
         """更新群聊和联系人列表"""
         self.group_listbox.delete(0, tk.END)
         for name, count in groups:
             self.group_listbox.insert(tk.END, f"群: {name} ({count}条)")
+        if not groups:
+            self.group_listbox.insert(tk.END, "未找到群聊")
         self.group_count.config(text=f"共 {len(groups)} 个群聊")
 
         self.contact_listbox.delete(0, tk.END)
@@ -768,11 +802,14 @@ class WeChatExporterGUI:
             self.contact_listbox.insert(tk.END, f"人: {name} ({count}条)")
         if len(contacts) > 100:
             self.contact_listbox.insert(tk.END, f"... 还有 {len(contacts) - 100} 个联系人")
+        if not contacts:
+            self.contact_listbox.insert(tk.END, "未找到联系人")
         self.contact_count.config(text=f"共 {len(contacts)} 个联系人" + (f"（显示前100个）" if len(contacts) > 100 else ""))
 
         self.groups = groups
         self.contacts = contacts
-        self.status_label.config(text=f"已加载 {len(groups)} 个群聊, {len(contacts)} 个联系人")
+        elapsed_text = f"，耗时 {elapsed:.1f} 秒" if elapsed is not None else ""
+        self.status_label.config(text=f"已加载 {len(groups)} 个群聊, {len(contacts)} 个联系人{elapsed_text}")
 
         # 自动切换到预览模式
         self._update_preview()
@@ -902,62 +939,79 @@ class WeChatExporterGUI:
                     contact_names.append(name)
                 args.extend(["--contacts", ",".join(contact_names)])
 
-            success, stdout, stderr = self.backend.run_command(args, timeout=300)
-
-            def done():
-                self.progress.stop()
-                self.progress.pack_forget()
-                self.is_exporting = False
-                self.export_btn.config(state=tk.NORMAL, text="开始导出")
-                self.repair_btn.config(state=tk.NORMAL)
-
-                if success:
-                    self.status_label.config(text="导出完成")
-
-                    # 显示结果
-                    self.preview_text.config(state=tk.NORMAL)
-                    self.preview_text.delete(1.0, tk.END)
-                    self.preview_text.insert(tk.END, "导出完成！\n\n", "title")
-
-                    if stdout:
-                        self.preview_text.insert(tk.END, "输出信息:\n", "subtitle")
-                        self.preview_text.insert(tk.END, stdout[:2000] + "\n", "info")
-
-                    # 查找导出文件
-                    if os.path.isdir(export_dir):
-                        files = [f for f in os.listdir(export_dir) if f.startswith("messages_")]
-                        if files:
-                            self.preview_text.insert(tk.END, f"\n导出文件 ({len(files)}个):\n", "subtitle")
-                            for f in files:
-                                fpath = os.path.join(export_dir, f)
-                                size_kb = os.path.getsize(fpath) / 1024
-                                self.preview_text.insert(tk.END, f"  📄 {f} ({size_kb:.1f} KB)\n", "ok")
-
-                    self.preview_text.insert(tk.END, f"\n文件保存在: {export_dir}\n", "info")
-                    self.preview_text.config(state=tk.DISABLED)
-
-                    messagebox.showinfo("导出成功", f"导出完成！\n\n文件已保存到:\n{export_dir}")
-                    if messagebox.askyesno("打开文件夹", "是否打开导出目录？"):
-                        subprocess.run(["open", export_dir])
-                else:
-                    err = stderr or stdout or "未知错误"
-                    self.status_label.config(text="导出失败")
-
-                    self.preview_text.config(state=tk.NORMAL)
-                    self.preview_text.delete(1.0, tk.END)
-                    self.preview_text.insert(tk.END, "导出失败\n\n", "title")
-                    self.preview_text.insert(tk.END, "错误信息:\n", "subtitle")
-                    self.preview_text.insert(tk.END, err[:3000] + "\n", "err")
-
-                    if "No module named" in err:
-                        self.preview_text.insert(tk.END, "\n💡 缺少依赖，请点击「一键修复」\n", "warn")
-                    self.preview_text.config(state=tk.DISABLED)
-
-                    messagebox.showerror("导出失败", f"导出失败:\n{err[:500]}")
-
-            self.root.after(0, done)
+            try:
+                success, stdout, stderr = self.backend.run_command(args, timeout=300)
+                self._export_queue.put((success, stdout, stderr, export_dir))
+            except Exception as e:
+                self._export_queue.put((False, "", f"{type(e).__name__}: {e}", export_dir))
 
         threading.Thread(target=do_export, daemon=True).start()
+        self.root.after(100, self._poll_export_queue)
+
+    def _poll_export_queue(self):
+        """在 Tk 主线程处理导出结果，确保进度条一定能收尾。"""
+        try:
+            success, stdout, stderr, export_dir = self._export_queue.get_nowait()
+        except queue.Empty:
+            if self.is_exporting:
+                self.root.after(100, self._poll_export_queue)
+            return
+
+        self._finish_export_ui()
+        if success:
+            self._show_export_success(stdout, export_dir)
+        else:
+            self._show_export_error(stderr or stdout or "未知错误")
+
+    def _finish_export_ui(self):
+        """停止导出忙碌状态并恢复按钮。"""
+        self.progress.stop()
+        self.progress.pack_forget()
+        self.is_exporting = False
+        self.export_btn.config(state=tk.NORMAL, text="开始导出")
+        self.repair_btn.config(state=tk.NORMAL)
+
+    def _show_export_success(self, stdout, export_dir):
+        self.status_label.config(text="导出完成")
+
+        self.preview_text.config(state=tk.NORMAL)
+        self.preview_text.delete(1.0, tk.END)
+        self.preview_text.insert(tk.END, "导出完成！\n\n", "title")
+
+        if stdout:
+            self.preview_text.insert(tk.END, "输出信息:\n", "subtitle")
+            self.preview_text.insert(tk.END, stdout[:2000] + "\n", "info")
+
+        if os.path.isdir(export_dir):
+            files = [f for f in os.listdir(export_dir) if f.startswith("messages_")]
+            if files:
+                self.preview_text.insert(tk.END, f"\n导出文件 ({len(files)}个):\n", "subtitle")
+                for f in files:
+                    fpath = os.path.join(export_dir, f)
+                    size_kb = os.path.getsize(fpath) / 1024
+                    self.preview_text.insert(tk.END, f"  📄 {f} ({size_kb:.1f} KB)\n", "ok")
+
+        self.preview_text.insert(tk.END, f"\n文件保存在: {export_dir}\n", "info")
+        self.preview_text.config(state=tk.DISABLED)
+
+        messagebox.showinfo("导出成功", f"导出完成！\n\n文件已保存到:\n{export_dir}")
+        if messagebox.askyesno("打开文件夹", "是否打开导出目录？"):
+            subprocess.run(["open", export_dir])
+
+    def _show_export_error(self, err):
+        self.status_label.config(text="导出失败")
+
+        self.preview_text.config(state=tk.NORMAL)
+        self.preview_text.delete(1.0, tk.END)
+        self.preview_text.insert(tk.END, "导出失败\n\n", "title")
+        self.preview_text.insert(tk.END, "错误信息:\n", "subtitle")
+        self.preview_text.insert(tk.END, err[:3000] + "\n", "err")
+
+        if "No module named" in err:
+            self.preview_text.insert(tk.END, "\n💡 缺少依赖，请点击「一键修复」\n", "warn")
+        self.preview_text.config(state=tk.DISABLED)
+
+        messagebox.showerror("导出失败", f"导出失败:\n{err[:500]}")
 
     def run(self):
         self.root.mainloop()
